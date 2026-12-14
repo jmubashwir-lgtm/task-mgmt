@@ -11,6 +11,7 @@ const state = {
   filter: { category: '', sprint: '', q: '', showDone: true },
   editing: null,      // task being edited in the drawer (null = new)
   selected: new Set(), // ids ticked for bulk edits
+  anchor: true,        // next render scrolls so the present sits at the top-left
   lastSel: null,      // anchor for shift-click range selection
   draft: {},          // prefilled values for a new task
 };
@@ -40,6 +41,7 @@ function sprintOptions(selected, { none = false } = {}) {
 const fmtStamp = (iso) => new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 const sprintKey = (t) => `${Math.floor(t.due_sprint / 100)}-${t.due_sprint % 100}`;   // a task's sprint = its due sprint
 const sprintLabel = (y, n) => `${y}-S${pad(n)}`;
+const isPast = (t) => !!t.due_sprint && t.due_sprint < Sprint.currentKey();   // previous-sprint item
 const isOverdue = (t) => !!t.due_sprint && t.status !== 'done' && t.due_sprint < Sprint.currentKey();
 const today = () => ymd(new Date());
 const currentSprint = () => Sprint.sprintFor(new Date());
@@ -118,22 +120,27 @@ function groups(tasks) {
         const isCur = y === cur.year && n === cur.number;
         return {
           key: `${y}-${n}`, title: r.label + (isCur ? ' · current' : ''),
-          sub: `${fmtDate(r.start)} – ${fmtDate(r.end)}`, color: isCur ? '#65BC7B' : null,
+          sub: `${fmtDate(r.start)} – ${fmtDate(r.end)}`, color: isCur ? '#65BC7B' : null, present: isCur,
           match: (t) => t.due_sprint === Sprint.key(y, n), patch: { due_sprint: Sprint.key(y, n) },
         };
       });
   }
-  // due-sprint buckets: reorder within a bucket only (due sprints change in the drawer, Gantt or bulk bar)
+  // due-sprint buckets, oldest first; the view opens on the present (overdue work if any, else this sprint).
+  // Reorder within a bucket only (due sprints change in the drawer, Gantt or bulk bar).
   const cur = Sprint.currentKey(), nxt = Sprint.addSprints(cur, 1);
+  const anyOverdue = tasks.some(isOverdue);
   return [
-    { key: 'overdue', title: 'Overdue', color: '#FC3A5D', match: (t) => isOverdue(t) },
-    { key: 'this', title: `Due this sprint · ${Sprint.keyLabel(cur)}`, color: '#65BC7B', match: (t) => t.due_sprint === cur },
+    { key: 'past-done', title: 'Earlier (done)', match: (t) => t.due_sprint && t.due_sprint < cur && t.status === 'done' },
+    { key: 'overdue', title: 'Overdue', color: '#FC3A5D', match: (t) => isOverdue(t), present: anyOverdue },
+    { key: 'this', title: `Due this sprint · ${Sprint.keyLabel(cur)}`, color: '#65BC7B', match: (t) => t.due_sprint === cur, present: !anyOverdue },
     { key: 'next', title: `Due next sprint · ${Sprint.keyLabel(nxt)}`, match: (t) => t.due_sprint === nxt },
     { key: 'later', title: 'Due later', match: (t) => t.due_sprint > nxt },
-    { key: 'past-done', title: 'Earlier (done)', match: (t) => t.due_sprint && t.due_sprint < cur && t.status === 'done' },
   ].map((x) => ({ ...x, locked: true }))
    .filter((x) => x.key !== 'past-done' || tasks.some(x.match));
 }
+
+// Within a column/group: present and future first, previous-sprint items after (order otherwise kept)
+const presentFirst = (items) => [...items.filter((t) => !isPast(t)), ...items.filter(isPast)];
 
 // ---------- chrome: header, filters ----------
 function renderChrome() {
@@ -163,6 +170,7 @@ function renderChrome() {
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.view === state.view));
   $('#groupBy').value = state.groupBy;
   $('#groupWrap').hidden = ['gantt', 'boss', 'scrum'].includes(state.view);
+  $('#nowBtn').hidden = ['boss', 'scrum'].includes(state.view);
   document.querySelector('.filters').style.visibility = ['boss', 'scrum'].includes(state.view) ? 'hidden' : '';
   renderClock();
 }
@@ -231,19 +239,86 @@ function refreshSel() {
 function render() {
   const tasks = visibleTasks();
   const main = $('#view');
+  main.dataset.view = state.view;
+  const g0 = $('.gantt'), keep = { x: main.scrollLeft, y: main.scrollTop, gx: g0?.scrollLeft, gy: g0?.scrollTop };
   if (!state.tasks.length) { main.innerHTML = EMPTY; return; }
-  if (state.view === 'boss') return renderBoss(main);
-  if (state.view === 'scrum') return renderScrum(main);
-  if (state.view === 'gantt') return renderGantt(main, tasks);
-  if (state.view === 'list') return renderList(main, tasks);
-  return renderBoard(main, tasks);
+  if (state.view === 'boss' || state.view === 'scrum') {
+    if (state.anchor) { main.scrollTo(0, 0); state.anchor = false; }
+    return state.view === 'boss' ? renderBoss(main) : renderScrum(main);
+  }
+  if (state.view === 'gantt') renderGantt(main, tasks);
+  else if (state.view === 'list') renderList(main, tasks);
+  else renderBoard(main, tasks);
+  sizeTails();
+  if (state.anchor) { anchorToPresent(); state.anchor = false; }
+  else {                                     // a refresh or edit: stay where you were
+    main.scrollLeft = keep.x; main.scrollTop = keep.y;
+    const g = $('.gantt'); if (g && keep.gx != null) { g.scrollLeft = keep.gx; g.scrollTop = keep.gy; }
+  }
+}
+
+// Make sure there is enough room after the present for it to scroll right up to the top-left edge.
+function sizeTails() {
+  const main = $('#view');
+  if (state.view === 'board') {
+    const tail = main.querySelector('.board .tail'), col = main.querySelector('.col[data-present]');
+    if (!tail || !col) return;
+    tail.style.width = '0px';
+    const board = main.querySelector('.board');
+    const afterPresent = board.getBoundingClientRect().right - col.getBoundingClientRect().left;
+    const padL = parseFloat(getComputedStyle(main).paddingLeft) || 0;
+    tail.style.width = `${Math.max(0, main.clientWidth - padL * 2 - afterPresent)}px`;
+  } else if (state.view === 'list') {
+    const tail = main.querySelector('.tail'), grp = main.querySelector('.group[data-present]');
+    if (!tail) return;
+    tail.style.height = '0px';
+    if (!grp) return;
+    const head = main.querySelector('.row-head');
+    const below = tail.getBoundingClientRect().top - grp.getBoundingClientRect().top;
+    tail.style.height = `${Math.max(0, main.clientHeight - (head ? head.offsetHeight : 0) - below - 8)}px`;
+  } else if (state.view === 'gantt') {
+    const g = $('.gantt'), tail = g?.querySelector('.tail'), row = g?.querySelector('.g-row[data-present]');
+    if (!tail) return;
+    tail.style.height = '0px';
+    if (!row) return;
+    const head = g.querySelector('.g-head');
+    const below = tail.getBoundingClientRect().top - row.getBoundingClientRect().top;
+    tail.style.height = `${Math.max(0, g.clientHeight - head.offsetHeight - below - 2)}px`;
+  }
+}
+
+// Put the present at the very top-left: the current sprint's column (Board), group (List) or
+// column + first current row (Gantt). Previous sprints sit to the left / above: drag back to see them.
+function anchorToPresent() {
+  const main = $('#view');
+  if (state.view === 'gantt') {
+    const g = $('.gantt'); if (!g) return;
+    g.scrollLeft = +g.dataset.presentX || 0;
+    const row = g.querySelector('.g-row[data-present]'), head = g.querySelector('.g-head');
+    g.scrollTop = 0;
+    if (row) g.scrollTop = row.getBoundingClientRect().top - head.getBoundingClientRect().bottom;
+    return;
+  }
+  const el = main.querySelector('[data-present]');
+  if (!el) return main.scrollTo(0, 0);
+  const mr = main.getBoundingClientRect(), er = el.getBoundingClientRect();
+  const padL = parseFloat(getComputedStyle(main).paddingLeft) || 0;
+  if (state.view === 'board') {
+    main.scrollTop = 0;
+    main.scrollLeft = er.left - mr.left + main.scrollLeft - padL;
+  } else {
+    const head = main.querySelector('.row-head');
+    main.scrollLeft = 0;
+    main.scrollTop = er.top - mr.top + main.scrollTop - (head ? head.offsetHeight : 0);
+  }
 }
 
 function renderBoard(main, tasks) {
   const gs = groups(tasks);
-  main.innerHTML = `<div class="board">${gs.map((g) => {
-    const items = tasks.filter(g.match);
-    return `<section class="col">
+  const timed = gs.some((g) => g.present);   // sprint/due boards: fixed columns + room after the last one
+  main.innerHTML = `<div class="board ${timed ? 'timed' : ''}" style="--n:${gs.length}${timed ? `;grid-template-columns:repeat(${gs.length}, var(--cw)) auto` : ''}">${gs.map((g) => {
+    const items = presentFirst(tasks.filter(g.match));
+    return `<section class="col ${g.present ? 'present' : ''}" ${g.present ? 'data-present' : ''}>
       <div class="col-head">
         <div class="col-title">${groupSel(items)}${g.color ? `<span class="dot" style="background:${g.color}"></span>` : ''}${esc(g.title)}
           <span class="count">${items.length}</span>${hoursIn(items.filter((t) => t.status !== 'done')) ? `<span class="hrs mono" title="Open estimated hours">${hoursIn(items.filter((t) => t.status !== 'done'))}</span>` : ''}</div>
@@ -251,14 +326,14 @@ function renderBoard(main, tasks) {
       </div>
       ${g.sub ? `<div class="col-sub" style="margin:-8px 4px 10px">${g.sub}</div>` : ''}
       <div class="drop" data-key="${g.key}">${items.map((t) => `
-        <article class="card ${t.status === 'done' ? 'done' : ''} ${state.selected.has(t.id) ? 'selected' : ''}" data-id="${t.id}">
+        <article class="card ${t.status === 'done' ? 'done' : ''} ${isPast(t) ? 'past' : ''} ${state.selected.has(t.id) ? 'selected' : ''}" data-id="${t.id}">
           ${selBox(t.id)}
           <div class="chips">${catChip(t)}${state.groupBy !== 'status' ? `<span class="status-tag ${t.status}">${STATUS[t.status]}</span>` : ''}</div>
           <div class="card-name">${esc(t.name)}</div>
           <div class="chips">${infoChips(t)}</div>
         </article>`).join('')}</div>
     </section>`;
-  }).join('')}</div>`;
+  }).join('')}${timed ? '<div class="tail"></div>' : ''}</div>`;
   wireDrag(main, gs, '.card');
 }
 
@@ -266,15 +341,15 @@ function renderList(main, tasks) {
   const gs = groups(tasks);
   main.innerHTML = `<div class="row-head"><span></span><span>Task</span><span class="hide-m">Category</span><span class="hide-m">Status</span><span>Due</span><span class="hide-m">Start</span><span class="hide-m">Est.</span><span class="hide-m">Updated</span></div>` +
     gs.map((g) => {
-      const items = tasks.filter(g.match);
-      return `<section class="group">
+      const items = presentFirst(tasks.filter(g.match));
+      return `<section class="group" ${g.present ? 'data-present' : ''}>
         <div class="group-head">${groupSel(items)}${g.color ? `<span class="dot" style="background:${g.color}"></span>` : ''}${esc(g.title)}
           <span class="count">${items.length}</span>${hoursIn(items.filter((t) => t.status !== 'done')) ? `<span class="hrs mono">${hoursIn(items.filter((t) => t.status !== 'done'))}</span>` : ''}${g.sub ? `<span class="col-sub">${g.sub}</span>` : ''}
           ${g.locked ? '' : `<button class="col-add" data-add="${g.key}" title="Add task here">+</button>`}</div>
         <div class="list drop" data-key="${g.key}">${items.map((t) => `
-          <div class="row ${t.status === 'done' ? 'done' : ''} ${state.selected.has(t.id) ? 'selected' : ''}" data-id="${t.id}">
+          <div class="row ${t.status === 'done' ? 'done' : ''} ${isPast(t) ? 'past' : ''} ${state.selected.has(t.id) ? 'selected' : ''}" data-id="${t.id}">
             ${selBox(t.id)}
-            <span class="name">${esc(t.name)}</span>
+            <span class="name"><span class="grip" title="Drag to reorder or move">⠿</span>${esc(t.name)}</span>
             <span class="cell hide-m">${catChip(t) || '—'}</span>
             <span class="cell hide-m"><span class="status-tag ${t.status}">${STATUS[t.status]}</span></span>
             <span class="cell" style="${isOverdue(t) ? 'color:var(--red)' : ''}">${dueLabel(t.due_sprint)}${t.sprint_update_count ? ` <span class="chip slipped">×${t.sprint_update_count}</span>` : ''}</span>
@@ -283,20 +358,20 @@ function renderList(main, tasks) {
             <span class="cell hide-m">${new Date(t.updated_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span>
           </div>`).join('') || ''}</div>
       </section>`;
-    }).join('');
-  wireDrag(main, gs, '.row');
+    }).join('') + '<div class="tail"></div>';
+  wireDrag(main, gs, '.row', '.grip');   // rows move by their grip; the rest of a row grabs the view
 }
 
 // ---------- drag & drop for Board and List ----------
 // Dropping into another group saves that group's value (status / category / sprint).
 // Dropping between two tasks saves a position halfway between them, so order is kept.
-function wireDrag(main, gs, itemSel) {
+function wireDrag(main, gs, itemSel, handle) {
   const byKey = Object.fromEntries(gs.map((g) => [g.key, g]));
   main.querySelectorAll('.drop').forEach((el) => {
     const g = byKey[el.dataset.key];
     new Sortable(el, {
       group: g.locked ? { name: 'locked-' + g.key, pull: false, put: false } : 'tasks',
-      draggable: itemSel, animation: 150,
+      draggable: itemSel, animation: 150, ...(handle ? { handle } : {}),
       filter: '.sel', preventOnFilter: false,       // clicking a tick box never starts a drag
       delay: 160, delayOnTouchOnly: true,           // lets you scroll on a phone without grabbing
       onEnd: (evt) => {
@@ -327,9 +402,14 @@ function renderGantt(main, tasks) {
   const cur = Sprint.currentKey();
   const startOf = (t) => t.start_sprint || t.due_sprint;
   const dueOf = (t) => Math.max(t.due_sprint || startOf(t), startOf(t));
-  const rows = [...tasks].sort((a, b) => startOf(a) - startOf(b) || dueOf(a) - dueOf(b) || a.position - b.position);
+  // Previous-sprint tasks first (above), then present and future; the view opens on the first present row
+  const order = (a, b) => startOf(a) - startOf(b) || dueOf(a) - dueOf(b) || a.position - b.position;
+  const rows = [...tasks.filter(isPast).sort(order), ...tasks.filter((t) => !isPast(t)).sort(order)];
+  const firstPresent = rows.find((t) => !isPast(t));
   let from = Math.min(Sprint.addSprints(cur, -1), ...rows.map(startOf));
-  let to = Math.max(Sprint.addSprints(cur, 4), ...rows.map(dueOf));
+  const lwPx = window.innerWidth <= 760 ? 140 : 260;
+  const fill = Math.ceil((main.clientWidth - lwPx) / SW);           // columns visible from "now" onwards
+  let to = Math.max(Sprint.addSprints(cur, Math.max(4, fill)), ...rows.map(dueOf));
   const cols = []; for (let k = from; k <= to; k = Sprint.addSprints(k, 1)) cols.push(k);
   const idx = (k) => cols.indexOf(k);
   const W = cols.length * SW;
@@ -356,19 +436,20 @@ function renderGantt(main, tasks) {
         const s0 = idx(startOf(t)), e0 = idx(dueOf(t));
         const col = t.category_color || '#0C0C0D';
         const dark = ['#7BFDFD', '#FCED67', '#7CFE86'].includes((col || '').toUpperCase());
-        return `<div class="g-row">
-          <div class="g-label ${state.selected.has(t.id) ? 'selected' : ''}" data-open="${t.id}">${selBox(t.id)}${t.category_color ? `<span class="dot" style="background:${t.category_color}"></span>` : ''}<span>${esc(t.name)}</span>${t.estimate_hours != null ? `<em class="mono">${t.estimate_hours}h</em>` : ''}</div>
+        return `<div class="g-row" ${t === firstPresent ? 'data-present' : ''}>
+          <div class="g-label ${isPast(t) ? 'past' : ''} ${state.selected.has(t.id) ? 'selected' : ''}" data-open="${t.id}">${selBox(t.id)}${t.category_color ? `<span class="dot" style="background:${t.category_color}"></span>` : ''}<span>${esc(t.name)}</span>${t.estimate_hours != null ? `<em class="mono">${t.estimate_hours}h</em>` : ''}</div>
           <div class="g-track" style="width:${W}px">
-            <div class="g-bar ${t.due_sprint ? '' : 'nodeadline'} ${t.status === 'done' ? 'done' : ''} ${isOverdue(t) ? 'overdue' : ''}"
+            <div class="g-bar ${t.due_sprint ? '' : 'nodeadline'} ${t.status === 'done' ? 'done' : ''} ${isPast(t) ? 'past' : ''} ${isOverdue(t) ? 'overdue' : ''}"
                  data-id="${t.id}" style="left:${s0 * SW + 4}px;width:${(e0 - s0 + 1) * SW - 8}px;background:${col};${dark ? 'color:#0C0C0D' : ''}"
                  title="${esc(t.name)} · ${Sprint.keyLabel(startOf(t))} → ${t.due_sprint ? Sprint.keyLabel(t.due_sprint) : 'no due sprint'}">
               <span class="g-handle l"></span>${esc(t.name)}<span class="g-handle r"></span>
             </div>
           </div></div>`;
       }).join('')}
+      <div class="tail"><div class="g-tail-label"></div></div>
     </div></div></div>`;
-  $('.gantt').style.setProperty('--lw', window.innerWidth <= 760 ? '140px' : '260px');
-  $('.gantt').scrollLeft = Math.max(0, (idx(cur) - 1) * SW);
+  $('.gantt').style.setProperty('--lw', `${lwPx}px`);
+  $('.gantt').dataset.presentX = idx(cur) * SW;   // current sprint column sits right after the task names
 
   main.querySelectorAll('[data-open]').forEach((el) => el.addEventListener('click', (e) => onItemClick(e, +el.dataset.open)));
   main.querySelectorAll('.g-bar').forEach((bar) => wireBar(bar, SW, startOf, dueOf));
@@ -480,14 +561,50 @@ async function saveDrawer(e) {
   load();
 }
 
+// ---------- grab and drag to move around (Board, List, Gantt) ----------
+// Hold the mouse on empty space (or a list row / Gantt name) and drag: the view moves with it.
+// Cards, Gantt bars and list grips keep their own drag (moving tasks). Touch screens scroll natively.
+let suppressClickUntil = 0;
+function wirePan() {
+  const NO_PAN = 'button, input, select, textarea, a, label, .sel, .grip, .card, .g-bar';
+  window.addEventListener('click', (e) => {
+    if (Date.now() < suppressClickUntil) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+  $('#view').addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    if (!['board', 'list', 'gantt'].includes(state.view) || e.target.closest(NO_PAN)) return;
+    const sc = state.view === 'gantt' ? $('.gantt') : $('#view');
+    if (!sc) return;
+    e.preventDefault();                                   // no text selection while dragging
+    const x0 = e.clientX, y0 = e.clientY, l0 = sc.scrollLeft, t0 = sc.scrollTop;
+    let panning = false;
+    const move = (ev) => {
+      const dx = ev.clientX - x0, dy = ev.clientY - y0;
+      if (!panning && Math.hypot(dx, dy) < 5) return;      // a small wobble is still a click
+      if (!panning) { panning = true; sc.classList.add('panning'); }
+      sc.scrollLeft = l0 - dx; sc.scrollTop = t0 - dy;
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      sc.classList.remove('panning');
+      if (panning) suppressClickUntil = Date.now() + 80;   // the release is not a click on a task
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  });
+}
+
 // ---------- events ----------
 function wire() {
   document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => {
-    state.view = b.dataset.view; savePref('view', state.view); renderChrome(); render();
+    state.view = b.dataset.view; savePref('view', state.view); state.anchor = true; renderChrome(); render();
   }));
-  $('#groupBy').addEventListener('change', (e) => { state.groupBy = e.target.value; savePref('groupBy', state.groupBy); render(); });
-  $('#fCategory').addEventListener('change', (e) => { state.filter.category = e.target.value; render(); });
-  $('#fSprint').addEventListener('change', (e) => { state.filter.sprint = e.target.value; render(); });
+  $('#groupBy').addEventListener('change', (e) => { state.groupBy = e.target.value; savePref('groupBy', state.groupBy); state.anchor = true; render(); });
+  $('#nowBtn').addEventListener('click', () => { state.anchor = true; render(); });
+  wirePan();
+  $('#fCategory').addEventListener('change', (e) => { state.filter.category = e.target.value; state.anchor = true; render(); });
+  $('#fSprint').addEventListener('change', (e) => { state.filter.sprint = e.target.value; state.anchor = true; render(); });
   $('#fSearch').addEventListener('input', (e) => { state.filter.q = e.target.value; render(); });
   $('#fDone').addEventListener('change', (e) => { state.filter.showDone = e.target.checked; render(); });
 
@@ -505,7 +622,7 @@ function wire() {
     if (b.dataset.jump === 'sprint') { const c = currentSprint(); state.filter.sprint = `${c.year}-${c.number}`; $('#fSprint').value = state.filter.sprint; state.groupBy = 'status'; }
     else state.groupBy = 'due';
     if (state.view === 'gantt') state.view = 'list';
-    renderChrome(); render();
+    state.anchor = true; renderChrome(); render();
   });
 
   $('#statusSeg').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setStatus(b.dataset.v); });
@@ -523,14 +640,6 @@ function wire() {
     await api('DELETE', `/api/tasks/${state.editing.id}`); closeDrawer(); toast('Deleted'); load();
   });
 
-  $('#themeBtn').addEventListener('click', () => {
-    const dark = document.documentElement.dataset.theme
-      ? document.documentElement.dataset.theme === 'dark'
-      : matchMedia('(prefers-color-scheme: dark)').matches;
-    document.documentElement.dataset.theme = dark ? 'light' : 'dark';
-    savePref('theme', document.documentElement.dataset.theme);
-  });
-  const th = pref('theme', ''); if (th) document.documentElement.dataset.theme = th;
 
   // Pick up changes Claude makes: refresh when you come back to the tab, and every minute.
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
